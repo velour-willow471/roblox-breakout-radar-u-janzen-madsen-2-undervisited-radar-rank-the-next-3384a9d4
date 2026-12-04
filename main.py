@@ -28,6 +28,16 @@ week any pick scores zero. The number of picks follows the drift:
 3 in a quiet week, 6 in a normal week, 10 in a viral week, and every
 pick must clear a 0.03 probability floor.
 
+One more guard, for established games: a spike that is already fading
+-- the last day far above the game's own history, yet down hard from
+the day before -- is a one-day wonder that already peaked, not a
+breakout. Across the kit's twelve practice weeks no breakout at all
+has that signature, while 69 eligible non-breakouts (105 counting
+ineligible ones) do, so such a game's probability is cut to a quarter
+before ranking. The same pattern in milder form (a moderate spike
+that is already fading) also holds no breakout at all, so it takes a
+milder halving instead.
+
 Python 3 standard library only, no network, fully deterministic:
 fixed weights, no randomness, ties broken by game id.
 """
@@ -58,6 +68,43 @@ VIRAL_BOUNDARY = 0.017  # at or above this: viral week, 10 picks
 FLOOR = 0.03            # minimum probability for a pick
 ELIGIBLE_VISITS = 25000
 ESTABLISHED_DAYS = 7    # non-zero days needed to count as established
+
+# Fading-spike rule (established games only): a game whose last day sits
+# far above its own history yet already fell hard from the day before is
+# a one-day wonder that already peaked. Across the kit's twelve practice
+# weeks no established breakout has spike > 1.0 with a last-day log-change
+# below -0.3, while 69 eligible non-breakouts (105 counting ineligible
+# ones) do, so such a game's probability is cut to a quarter. The same
+# pattern in milder form -- a moderate spike (above 0.5) that is already
+# fading -- also holds no breakout at all (21 eligible non-breakouts,
+# 37 counting ineligible ones), so it takes a milder halving instead.
+FADE_SPIKE = 1.0        # log(last day / median of prior days) above this
+FADE_SPIKE_MILD = 0.5   # moderate spike: above this, below FADE_SPIKE
+FADE_DROP = -0.3        # log(last day / day before) below this
+FADE_FACTOR = 0.25      # probability multiplier for a fading spike
+FADE_FACTOR_MILD = 0.5  # probability multiplier for a mildly fading spike
+
+
+def _fading_spike_factor(game):
+    """Multiplier for an established game whose spike is already fading.
+
+    Returns FADE_FACTOR when the game's last day is far above its own
+    history yet fell hard from the day before, FADE_FACTOR_MILD for the
+    same pattern in milder form, and 1.0 otherwise.
+    """
+    daily = game.get("daily_visits") or []
+    vals = [v for v in daily if v > 0]
+    if len(vals) < 2:
+        return 1.0
+    prior = vals[:-1]
+    spike = math.log(vals[-1] / max(_median(prior), 1))
+    spike = max(-2.0, min(2.0, spike))
+    last_change = math.log(vals[-1] / max(vals[-2], 1))
+    if spike > FADE_SPIKE and last_change < FADE_DROP:
+        return FADE_FACTOR
+    if spike > FADE_SPIKE_MILD and last_change < FADE_DROP:
+        return FADE_FACTOR_MILD
+    return 1.0
 
 
 def _median(values):
@@ -168,7 +215,12 @@ def rank(snapshot):
         kind, feats = _features(game, drift)
         model = (EST_MU, EST_SD, EST_W, EST_B) if kind == "est" \
             else (NEW_MU, NEW_SD, NEW_W, NEW_B)
-        scored.append((_score(model, feats), str(game.get("id"))))
+        prob = _score(model, feats)
+        if kind == "est":
+            # A spike that is already fading is a one-day wonder, not a
+            # breakout: demote it so it cannot outrank a steady grower.
+            prob *= _fading_spike_factor(game)
+        scored.append((prob, str(game.get("id"))))
 
     # Highest probability first; ties broken by game id for determinism.
     scored.sort(key=lambda item: (-item[0], item[1]))
